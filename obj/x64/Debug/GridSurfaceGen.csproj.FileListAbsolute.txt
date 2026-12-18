@@ -1,0 +1,6 @@
+C:\Users\micae\.gemini\antigravity\scratch\GridSurfaceGen\bin\x64\Debug\GridSurfaceGen.dll
+C:\Users\micae\.gemini\antigravity\scratch\GridSurfaceGen\bin\x64\Debug\GridSurfaceGen.pdb
+C:\Users\micae\.gemini\antigravity\scratch\GridSurfaceGen\obj\x64\Debug\GridSurfaceGen.csproj.AssemblyReference.cache
+C:\Users\micae\.gemini\antigravity\scratch\GridSurfaceGen\obj\x64\Debug\GridSurfaceGen.csproj.CoreCompileInputs.cache
+C:\Users\micae\.gemini\antigravity\scratch\GridSurfaceGen\obj\x64\Debug\GridSurfaceGen.dll
+C:\Users\micae\.gemini\antigravity\scratch\GridSurfaceGen\obj\x64\Debug\GridSurfaceGen.pdb
