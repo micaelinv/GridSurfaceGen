@@ -30,10 +30,12 @@ namespace GridSurfaceGen.Models
         {
             PatternType = PatternType.Hexagrid;
             Direction = GridDirection.CutPocket;
-            PreviewMode = PreviewMode.Off;
+            PreviewMode = PreviewMode.FastLive;
             EvenSpacingAround = true;
             StaggerOddRows = true;
             PolygonSideMm = 40.0;
+            OrthoSquare = true;
+            OrthoHeightMm = 40.0;
             PatternAngleDeg = 0.0;
             CircumferentialCount = 12;
             AxialRows = 6;
@@ -51,8 +53,12 @@ namespace GridSurfaceGen.Models
         public bool EvenSpacingAround { get; set; }
         public bool StaggerOddRows { get; set; }
 
-        /// <summary>Primary sizing control: polygon side length in mm (0 or less falls back to legacy N x rows).</summary>
+        /// <summary>Primary sizing control: polygon side length (or Orthogrid width) in mm (0 or less falls back to legacy N x rows).</summary>
         public double PolygonSideMm { get; set; }
+        /// <summary>When true, Orthogrid cells are squares (height = PolygonSideMm).</summary>
+        public bool OrthoSquare { get; set; }
+        /// <summary>Orthogrid axial cell height in mm when OrthoSquare is false.</summary>
+        public double OrthoHeightMm { get; set; }
         /// <summary>Pattern rotation angle in degrees (-180 to 180) in developed physical space.</summary>
         public double PatternAngleDeg { get; set; }
 

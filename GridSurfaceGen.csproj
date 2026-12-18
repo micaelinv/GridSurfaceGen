@@ -59,11 +59,13 @@
   <ItemGroup>
     <Compile Include="Addin\SwAddin.cs" />
     <Compile Include="Builder\GridSolidWorksBuilder.cs" />
+    <Compile Include="Features\GridMacroFeature.cs" />
     <Compile Include="Math\GeometryTypes.cs" />
     <Compile Include="Math\GridMathEngine.cs" />
     <Compile Include="Models\GridParameters.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="UI\GridPMPage.cs" />
+    <Compile Include="UI\OpenGlPreviewRenderer.cs" />
     <Compile Include="UI\PMPHandler.cs" />
   </ItemGroup>
   <ItemGroup>

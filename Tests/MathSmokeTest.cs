@@ -53,6 +53,8 @@ namespace GridSurfaceGen.Tests
             TestPartialFace();
             TestNonStaggered();
             TestPolygonSideRegularity();
+            TestBoundaryCoverage();
+            TestRectangularOrthogrid();
 
             Console.WriteLine();
             Console.WriteLine("Checks: {0}, failures: {1}  ->  {2}", _checks, _failures, _failures == 0 ? "ALL PASS" : "FAILED");
@@ -408,7 +410,9 @@ namespace GridSurfaceGen.Tests
                         for (int i = 0; i < cell.Vertices.Count; i++)
                         {
                             UV a = cell.Vertices[i], b = cell.Vertices[(i + 1) % cell.Vertices.Count];
-                            if (!c.IsFullWrap && (a.U <= c.UStart + 1e-5 || a.U >= c.UEnd - 1e-5 || a.V <= 1e-5 || a.V >= 1.0 - 1e-5))
+                            if (a.V <= 0.02 || a.V >= 0.98)
+                            { interior = false; break; }
+                            if (!c.IsFullWrap && (a.U <= c.UStart + 1e-5 || a.U >= c.UEnd - 1e-5))
                             { interior = false; break; }
                             double dx = (b.U - a.U) * eng0.ReferenceRadius;
                             double dy = (b.V - a.V) * eng0.DomainSlantHeight;
@@ -471,7 +475,9 @@ namespace GridSurfaceGen.Tests
                             for (int i = 0; i < cell.Vertices.Count; i++)
                             {
                                 UV a = cell.Vertices[i], b = cell.Vertices[(i + 1) % cell.Vertices.Count];
-                                if (!c.IsFullWrap && (a.U <= c.UStart + 0.02 || a.U >= c.UEnd - 0.02 || a.V <= 0.05 || a.V >= 0.95))
+                                if (a.V <= 0.05 || a.V >= 0.95)
+                                { interior = false; break; }
+                                if (!c.IsFullWrap && (a.U <= c.UStart + 0.02 || a.U >= c.UEnd - 0.02))
                                 { interior = false; break; }
                                 double dx = (b.U - a.U) * engR.ReferenceRadius;
                                 double dy = (b.V - a.V) * engR.DomainSlantHeight;
@@ -523,6 +529,132 @@ namespace GridSurfaceGen.Tests
                     }
                     Check(foundHorizontalEdge, "Hexagrid at 30 deg has horizontal (flat-top) edges");
                 }
+            }
+        }
+
+        private static void TestBoundaryCoverage()
+        {
+            Console.WriteLine("=== Boundary coverage (top & bottom margins) ===");
+            double span = 119.1 * Math.PI / 180.0;
+            ConeDefinition[] cones =
+            {
+                new ConeDefinition(150, 150, 300, new Point3D(0, 0, 0), new Vector3D(0, 0, 1)),
+                new ConeDefinition(200, 200, 350, new Point3D(0, 0, 0), new Vector3D(0, 0, 1), 0.0, span, new Vector3D(1, 0, 0))
+            };
+            double[] angles = { 0.0, 30.0, 45.0 };
+
+            foreach (ConeDefinition c in cones)
+            {
+                foreach (PatternType pt in new[] { PatternType.Hexagrid, PatternType.Isogrid, PatternType.Orthogrid })
+                {
+                    foreach (double ang in angles)
+                    {
+                        if (c.IsFullWrap && ang != 0.0) continue;
+
+                        var gp = new GridParameters
+                        {
+                            PatternType = pt,
+                            PolygonSideMm = 40.0,
+                            PatternAngleDeg = ang,
+                            RibThicknessMm = 2.0,
+                            TopMarginMm = 10.0,
+                            BottomMarginMm = 10.0
+                        };
+                        var eng = new GridMathEngine(c, gp);
+                        List<CellLoop2D> loops = eng.GenerateCellLoops();
+                        Check(eng.PrintVerification(Console.Out), string.Format("coverage/{0}/full={1}/ang={2} verification", pt, c.IsFullWrap, ang));
+
+                        // Divide the angular span into 5 slices; EVERY slice must have a cell touching near v=0 and v=1.
+                        double sliceW = c.AngularSpan / 5.0;
+                        double minVGlobal = 1.0, maxVGlobal = 0.0;
+                        for (int s = 0; s < 5; s++)
+                        {
+                            double uLo = c.UStart + s * sliceW;
+                            double uHi = uLo + sliceW;
+                            double sMinV = 1.0, sMaxV = 0.0;
+                            foreach (CellLoop2D cell in loops)
+                            {
+                                double cu = 0.0, vMin = 1.0, vMax = 0.0;
+                                foreach (UV uv in cell.Vertices)
+                                {
+                                    cu += uv.U;
+                                    if (uv.V < vMin) vMin = uv.V;
+                                    if (uv.V > vMax) vMax = uv.V;
+                                }
+                                cu /= cell.Vertices.Count;
+                                if (cu >= uLo - 1e-6 && cu <= uHi + 1e-6)
+                                {
+                                    if (vMin < sMinV) sMinV = vMin;
+                                    if (vMax > sMaxV) sMaxV = vMax;
+                                }
+                            }
+                            if (sMinV < minVGlobal) minVGlobal = sMinV;
+                            if (sMaxV > maxVGlobal) maxVGlobal = sMaxV;
+                            Check(sMinV < 0.08, string.Format("coverage/{0}/full={1}/ang={2}/slice={3} fills bottom (minV={4:F4})", pt, c.IsFullWrap, ang, s, sMinV));
+                            Check(sMaxV > 0.92, string.Format("coverage/{0}/full={1}/ang={2}/slice={3} fills top (maxV={4:F4})", pt, c.IsFullWrap, ang, s, sMaxV));
+                        }
+                        Console.WriteLine("  coverage {0} (full={1}, ang={2}): cells={3}, minV={4:F4}, maxV={5:F4}",
+                            pt, c.IsFullWrap, ang, loops.Count, minVGlobal, maxVGlobal);
+                    }
+                }
+            }
+        }
+
+        private static void TestRectangularOrthogrid()
+        {
+            Console.WriteLine("=== Rectangular Orthogrid ===");
+            double span = 119.1 * Math.PI / 180.0;
+            ConeDefinition[] cones =
+            {
+                new ConeDefinition(150, 150, 300, new Point3D(0, 0, 0), new Vector3D(0, 0, 1)),
+                new ConeDefinition(200, 200, 350, new Point3D(0, 0, 0), new Vector3D(0, 0, 1), 0.0, span, new Vector3D(1, 0, 0))
+            };
+
+            foreach (ConeDefinition c in cones)
+            {
+                var gp = new GridParameters
+                {
+                    PatternType = PatternType.Orthogrid,
+                    PolygonSideMm = 60.0,
+                    OrthoSquare = false,
+                    OrthoHeightMm = 20.0,
+                    PatternAngleDeg = 0.0,
+                    RibThicknessMm = 0.0,
+                    TopMarginMm = 10.0,
+                    BottomMarginMm = 10.0
+                };
+                var eng = new GridMathEngine(c, gp);
+                List<CellLoop2D> loops = eng.GenerateCellLoops();
+                Check(eng.PrintVerification(Console.Out), "rectOrtho/full=" + c.IsFullWrap + " verification");
+
+                int interiorFound = 0;
+                double worstAspectErr = 0.0;
+                foreach (CellLoop2D cell in loops)
+                {
+                    if (cell.Vertices.Count != 4) continue;
+                    double minU = double.MaxValue, maxU = double.MinValue;
+                    double minV = double.MaxValue, maxV = double.MinValue;
+                    foreach (UV uv in cell.Vertices)
+                    {
+                        if (uv.U < minU) minU = uv.U;
+                        if (uv.U > maxU) maxU = uv.U;
+                        if (uv.V < minV) minV = uv.V;
+                        if (uv.V > maxV) maxV = uv.V;
+                    }
+                    // Skip cells clipped vertically or horizontally
+                    if (minV <= 1e-4 || maxV >= 1.0 - 1e-4) continue;
+                    if (!c.IsFullWrap && (minU <= c.UStart + 1e-4 || maxU >= c.UEnd - 1e-4)) continue;
+
+                    double w = (maxU - minU) * eng.ReferenceRadius;
+                    double h = (maxV - minV) * eng.DomainSlantHeight;
+                    double aspect = w / h;
+                    double err = Math.Abs(aspect - 3.0) / 3.0;
+                    if (err > worstAspectErr) worstAspectErr = err;
+                    interiorFound++;
+                }
+                Console.WriteLine("  rectOrtho (full={0}): interior={1}, worst aspect err vs 3:1 = {2:P2}", c.IsFullWrap, interiorFound, worstAspectErr);
+                Check(interiorFound > 0, "rectOrtho/full=" + c.IsFullWrap + " has interior cells");
+                Check(worstAspectErr < 0.02, "rectOrtho/full=" + c.IsFullWrap + " interior aspect ratio is 3:1");
             }
         }
     }

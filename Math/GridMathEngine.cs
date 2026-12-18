@@ -47,6 +47,11 @@ namespace GridSurfaceGen.Geometry
             {
                 if (double.IsNaN(p.PolygonSideMm) || double.IsInfinity(p.PolygonSideMm))
                     throw new ArgumentException("PolygonSideMm must be a finite positive value.");
+                if (p.PatternType == PatternType.Orthogrid && !p.OrthoSquare)
+                {
+                    if (double.IsNaN(p.OrthoHeightMm) || double.IsInfinity(p.OrthoHeightMm) || !(p.OrthoHeightMm > 0.0))
+                        throw new ArgumentException("OrthoHeightMm must be a finite positive value when OrthoSquare is false.");
+                }
             }
             else
             {
@@ -98,8 +103,10 @@ namespace GridSurfaceGen.Geometry
                 _w = _isFullWrap ? (_wDomain / System.Math.Max(3, _cols)) : w0;
                 double rowPitch = p.PatternType == PatternType.Hexagrid
                     ? (p.StaggerOddRows ? 1.5 * p.PolygonSideMm : 2.0 * p.PolygonSideMm)
-                    : (p.PatternType == PatternType.Isogrid ? 0.5 * Sqrt3 * p.PolygonSideMm : p.PolygonSideMm);
-                _rows = System.Math.Max(1, (int)System.Math.Floor(_hd / rowPitch + 1e-9));
+                    : (p.PatternType == PatternType.Isogrid
+                        ? 0.5 * Sqrt3 * p.PolygonSideMm
+                        : (p.OrthoSquare ? p.PolygonSideMm : p.OrthoHeightMm));
+                _rows = System.Math.Max(1, (int)System.Math.Ceiling(_hd / rowPitch));
             }
             else
             {
@@ -346,27 +353,32 @@ namespace GridSurfaceGen.Geometry
         private void BuildRegularFullWrap(List<CellLoop2D> cells)
         {
             double s = _p.PolygonSideMm;
+            double orthoH = _p.OrthoSquare ? s : _p.OrthoHeightMm;
             double w0 = _p.PatternType == PatternType.Hexagrid ? Sqrt3 * s : s;
             int nCols = System.Math.Max(3, (int)System.Math.Round(_wDomain / w0));
             double wEff = _wDomain / nCols;
-            double sEff = s * (wEff / w0);
+            double scale = wEff / w0;
+            double sEff = s * scale;
             _cols = nCols;
             _w = wEff;
 
+            var rowSet = new HashSet<int>();
+
             if (_p.PatternType == PatternType.Orthogrid)
             {
-                double cellH = sEff;
+                double cellH = orthoH * scale;
                 int nRows = System.Math.Max(1, (int)System.Math.Floor(_hd / cellH + 1e-9));
-                _rows = nRows;
                 double yOff = 0.5 * (_hd - nRows * cellH);
-                bool clipY = yOff < -1e-9;
-                for (int r = 0; r < nRows; r++)
+                int rStart = yOff > 1e-6 ? -2 : -2;
+                int rEnd = nRows + 1;
+                for (int r = rStart; r <= rEnd; r++)
                 {
                     double y0 = yOff + r * cellH, y1 = y0 + cellH;
                     for (int c = 0; c < nCols; c++)
                     {
                         double x0 = c * wEff, x1 = (c + 1) * wEff;
-                        AddRegularPoly(cells, r, c, new[] { x0, y0, x1, y0, x1, y1, x0, y1 }, false, clipY);
+                        if (AddRegularPoly(cells, r, c, new[] { x0, y0, x1, y0, x1, y1, x0, y1 }, false, true))
+                            rowSet.Add(r);
                     }
                 }
             }
@@ -374,18 +386,19 @@ namespace GridSurfaceGen.Geometry
             {
                 double cellH = 0.5 * Sqrt3 * sEff;
                 int nRows = System.Math.Max(1, (int)System.Math.Floor(_hd / cellH + 1e-9));
-                _rows = nRows;
                 double yOff = 0.5 * (_hd - nRows * cellH);
-                bool clipY = yOff < -1e-9;
-                for (int r = 0; r < nRows; r++)
+                for (int r = -2; r <= nRows + 1; r++)
                 {
                     double y0 = yOff + r * cellH, y1 = y0 + cellH;
-                    double o = (_p.StaggerOddRows && (r % 2 == 1)) ? 0.5 : 0.0;
+                    bool stagger = _p.StaggerOddRows && (((r % 2) + 2) % 2 == 1);
+                    double o = stagger ? 0.5 : 0.0;
                     for (int i = 0; i < nCols; i++)
                     {
                         double xl = (i + o) * wEff;
-                        AddRegularPoly(cells, r, 2 * i, new[] { xl, y0, xl + wEff, y0, xl + 0.5 * wEff, y1 }, false, clipY);
-                        AddRegularPoly(cells, r, 2 * i + 1, new[] { xl + wEff, y0, xl + 1.5 * wEff, y1, xl + 0.5 * wEff, y1 }, false, clipY);
+                        if (AddRegularPoly(cells, r, 2 * i, new[] { xl, y0, xl + wEff, y0, xl + 0.5 * wEff, y1 }, false, true))
+                            rowSet.Add(r);
+                        if (AddRegularPoly(cells, r, 2 * i + 1, new[] { xl + wEff, y0, xl + 1.5 * wEff, y1, xl + 0.5 * wEff, y1 }, false, true))
+                            rowSet.Add(r);
                     }
                 }
             }
@@ -394,19 +407,18 @@ namespace GridSurfaceGen.Geometry
                 double cellH = 2.0 * sEff;
                 double rowPitch = _p.StaggerOddRows ? 1.5 * sEff : 2.0 * sEff;
                 int nRows = System.Math.Max(1, (int)System.Math.Floor((_hd - cellH) / rowPitch + 1e-9) + 1);
-                _rows = nRows;
                 double totalH = (nRows - 1) * rowPitch + cellH;
                 double yOff = 0.5 * (_hd - totalH);
-                bool clipY = yOff < -1e-9;
                 double hw = 0.5 * wEff;
-                for (int r = 0; r < nRows; r++)
+                for (int r = -2; r <= nRows + 1; r++)
                 {
                     double cy = yOff + sEff + r * rowPitch;
-                    double o = (_p.StaggerOddRows && (r % 2 == 1)) ? 0.5 : 0.0;
+                    bool stagger = _p.StaggerOddRows && (((r % 2) + 2) % 2 == 1);
+                    double o = stagger ? 0.5 : 0.0;
                     for (int c = 0; c < nCols; c++)
                     {
                         double cx = (c + 0.5 + o) * wEff;
-                        AddRegularPoly(cells, r, c, new[]
+                        if (AddRegularPoly(cells, r, c, new[]
                         {
                             cx,      cy - sEff,
                             cx + hw, cy - 0.5 * sEff,
@@ -414,17 +426,22 @@ namespace GridSurfaceGen.Geometry
                             cx,      cy + sEff,
                             cx - hw, cy + 0.5 * sEff,
                             cx - hw, cy - 0.5 * sEff
-                        }, false, clipY);
+                        }, false, true))
+                            rowSet.Add(r);
                     }
                 }
             }
+
+            _rows = rowSet.Count;
         }
 
         private void BuildRegularClipped(List<CellLoop2D> cells)
         {
             double s = _p.PolygonSideMm;
+            double orthoH = _p.OrthoSquare ? s : _p.OrthoHeightMm;
+            double maxCell = System.Math.Max(s, orthoH);
             double cxDom = 0.5 * _wDomain, cyDom = 0.5 * _hd;
-            double halfDiag = 0.5 * System.Math.Sqrt(_wDomain * _wDomain + _hd * _hd) + 2.0 * s;
+            double halfDiag = 0.5 * System.Math.Sqrt(_wDomain * _wDomain + _hd * _hd) + 3.0 * maxCell;
             double theta = _p.PatternAngleDeg * System.Math.PI / 180.0;
             double cosT = System.Math.Cos(theta), sinT = System.Math.Sin(theta);
 
@@ -434,12 +451,14 @@ namespace GridSurfaceGen.Geometry
             if (_p.PatternType == PatternType.Orthogrid)
             {
                 _w = s;
-                int iMin = (int)System.Math.Floor(-halfDiag / s) - 1;
-                int iMax = (int)System.Math.Ceiling(halfDiag / s) + 1;
-                for (int r = iMin; r <= iMax; r++)
+                int cMin = (int)System.Math.Floor(-halfDiag / s) - 3;
+                int cMax = (int)System.Math.Ceiling(halfDiag / s) + 3;
+                int rMin = (int)System.Math.Floor(-halfDiag / orthoH) - 3;
+                int rMax = (int)System.Math.Ceiling(halfDiag / orthoH) + 3;
+                for (int r = rMin; r <= rMax; r++)
                 {
-                    double py0 = r * s, py1 = py0 + s;
-                    for (int c = iMin; c <= iMax; c++)
+                    double py0 = r * orthoH, py1 = py0 + orthoH;
+                    for (int c = cMin; c <= cMax; c++)
                     {
                         double px0 = c * s, px1 = px0 + s;
                         if (AddRotatedClipped(cells, r, c, new[] { px0, py0, px1, py0, px1, py1, px0, py1 }, cosT, sinT, cxDom, cyDom))
@@ -451,10 +470,10 @@ namespace GridSurfaceGen.Geometry
             {
                 _w = s;
                 double h = 0.5 * Sqrt3 * s;
-                int rMin = (int)System.Math.Floor(-halfDiag / h) - 1;
-                int rMax = (int)System.Math.Ceiling(halfDiag / h) + 1;
-                int iMin = (int)System.Math.Floor(-halfDiag / s) - 2;
-                int iMax = (int)System.Math.Ceiling(halfDiag / s) + 2;
+                int rMin = (int)System.Math.Floor(-halfDiag / h) - 3;
+                int rMax = (int)System.Math.Ceiling(halfDiag / h) + 3;
+                int iMin = (int)System.Math.Floor(-halfDiag / s) - 3;
+                int iMax = (int)System.Math.Ceiling(halfDiag / s) + 3;
                 for (int r = rMin; r <= rMax; r++)
                 {
                     double py0 = r * h, py1 = py0 + h;
@@ -476,10 +495,10 @@ namespace GridSurfaceGen.Geometry
                 double hw = 0.5 * w0;
                 double rowPitch = _p.StaggerOddRows ? 1.5 * s : 2.0 * s;
                 _w = w0;
-                int rMin = (int)System.Math.Floor(-halfDiag / rowPitch) - 1;
-                int rMax = (int)System.Math.Ceiling(halfDiag / rowPitch) + 1;
-                int cMin = (int)System.Math.Floor(-halfDiag / w0) - 2;
-                int cMax = (int)System.Math.Ceiling(halfDiag / w0) + 2;
+                int rMin = (int)System.Math.Floor(-halfDiag / rowPitch) - 3;
+                int rMax = (int)System.Math.Ceiling(halfDiag / rowPitch) + 3;
+                int cMin = (int)System.Math.Floor(-halfDiag / w0) - 3;
+                int cMax = (int)System.Math.Ceiling(halfDiag / w0) + 3;
                 for (int r = rMin; r <= rMax; r++)
                 {
                     double cy = r * rowPitch;
@@ -551,7 +570,7 @@ namespace GridSurfaceGen.Geometry
                 uvPoly.Add(new UV(_uStart + poly[i].X / _rm, poly[i].Y / _hd));
 
             List<UV> inset;
-            if (!TryInset(uvPoly, 0.1, out inset)) return false;
+            if (!TryInset(uvPoly, 0.05, out inset)) return false;
 
             cells.Add(new CellLoop2D { Pattern = _p.PatternType, Row = row, Column = col, Vertices = inset });
             return true;
@@ -647,20 +666,74 @@ namespace GridSurfaceGen.Geometry
             return res;
         }
 
+        /// <summary>
+        /// Insets a convex CCW (u,v) polygon by ribThickness/2 in local physical units using
+        /// iterative Sutherland-Hodgman half-plane clipping. Properly collapses tiny stub edges
+        /// created by domain clipping without discarding valid large partial boundary cells.
+        /// </summary>
         private bool TryInset(List<UV> poly, double minEdgeMm, out List<UV> result)
         {
             result = null;
+            if (poly == null || poly.Count < 3) return false;
+
             if (_halfRib <= 0)
             {
-                if (minEdgeMm > 0.0 && HasShortEdge(poly, minEdgeMm)) return false;
-                result = new List<UV>(poly);
+                var copy = new List<UV>(poly);
+                copy = DedupeUVPhysical(copy, minEdgeMm > 0.0 ? minEdgeMm : 1e-6);
+                if (copy.Count < 3) return false;
+                if (minEdgeMm > 0.0 && PhysicalAreaMm2(copy) < 0.5) return false;
+                result = copy;
                 return true;
             }
 
+            var cur = new List<UV>(poly);
             int n = poly.Count;
-            var p0 = new UV[n];      // point on offset line i
-            var dir = new UV[n];     // direction of edge i in (u,v)
 
+            // Fast exact path: consecutive offset-line intersections preserve 1:1 vertex order with poly.
+            bool fastOk = true;
+            var p0Arr = new UV[n];
+            var dirArr = new UV[n];
+            for (int i = 0; i < n; i++)
+            {
+                UV a = poly[i], b = poly[(i + 1) % n];
+                double rLocal = RadiusAtV(0.5 * (a.V + b.V));
+                double dxp = (b.U - a.U) * rLocal;
+                double dyp = (b.V - a.V) * _hd;
+                double len = System.Math.Sqrt(dxp * dxp + dyp * dyp);
+                if (len < 1e-12) { fastOk = false; break; }
+                double nx = -dyp / len, ny = dxp / len;
+                p0Arr[i] = new UV(a.U + _halfRib * nx / rLocal, a.V + _halfRib * ny / _hd);
+                dirArr[i] = new UV(b.U - a.U, b.V - a.V);
+            }
+            if (fastOk)
+            {
+                var fastRes = new List<UV>(n);
+                for (int i = 0; i < n; i++)
+                {
+                    int k = (i + n - 1) % n;
+                    double den = dirArr[k].U * dirArr[i].V - dirArr[k].V * dirArr[i].U;
+                    double qx = p0Arr[i].U - p0Arr[k].U, qy = p0Arr[i].V - p0Arr[k].V;
+                    if (System.Math.Abs(den) < 1e-14)
+                        fastRes.Add(p0Arr[i]);
+                    else
+                    {
+                        double s = (qx * dirArr[i].V - qy * dirArr[i].U) / den;
+                        fastRes.Add(new UV(p0Arr[k].U + s * dirArr[k].U, p0Arr[k].V + s * dirArr[k].V));
+                    }
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    UV a = fastRes[i], b = fastRes[(i + 1) % n];
+                    if ((b.U - a.U) * dirArr[i].U + (b.V - a.V) * dirArr[i].V <= 0) { fastOk = false; break; }
+                }
+                if (fastOk && (minEdgeMm <= 0.0 || (!HasShortEdge(fastRes, minEdgeMm) && PhysicalAreaMm2(fastRes) >= 0.5)))
+                {
+                    result = fastRes;
+                    return true;
+                }
+            }
+
+            // Fallback for clipped boundary polygons with stub edges: iterative Sutherland-Hodgman half-plane clip.
             for (int i = 0; i < n; i++)
             {
                 UV a = poly[i], b = poly[(i + 1) % n];
@@ -668,44 +741,104 @@ namespace GridSurfaceGen.Geometry
                 double dxp = (b.U - a.U) * rLocal;     // physical arc component
                 double dyp = (b.V - a.V) * _hd;        // physical slant component
                 double len = System.Math.Sqrt(dxp * dxp + dyp * dyp);
-                if (len < 1e-12) return false;
-                double nx = -dyp / len, ny = dxp / len;  // inward normal for CCW polygon
-                p0[i] = new UV(a.U + _halfRib * nx / rLocal, a.V + _halfRib * ny / _hd);
-                dir[i] = new UV(b.U - a.U, b.V - a.V);
+                if (len < 1e-9) continue;
+
+                double nx = -dyp / len, ny = dxp / len;  // inward unit normal for CCW polygon
+                double p0u = a.U + _halfRib * nx / rLocal;
+                double p0v = a.V + _halfRib * ny / _hd;
+
+                // Keep half-plane: nx * rLocal * (u - p0u) + ny * _hd * (v - p0v) >= 0
+                cur = ClipUVHalfPlane(cur, nx * rLocal, ny * _hd, -(nx * rLocal * p0u + ny * _hd * p0v));
+                if (cur.Count < 3) return false;
             }
 
-            var res = new List<UV>(n);
-            for (int i = 0; i < n; i++)
+            cur = DedupeUVPhysical(cur, minEdgeMm > 0.0 ? minEdgeMm : 1e-5);
+            if (cur.Count < 3) return false;
+
+            double area = PhysicalAreaMm2(cur);
+            if (area <= 1e-6) return false;
+            if (minEdgeMm > 0.0)
             {
-                int k = (i + n - 1) % n;   // previous edge
-                double den = dir[k].U * dir[i].V - dir[k].V * dir[i].U;
-                double qx = p0[i].U - p0[k].U, qy = p0[i].V - p0[k].V;
-                if (System.Math.Abs(den) < 1e-14)
-                    res.Add(p0[i]);
-                else
-                {
-                    double s = (qx * dir[i].V - qy * dir[i].U) / den;
-                    res.Add(new UV(p0[k].U + s * dir[k].U, p0[k].V + s * dir[k].V));
-                }
+                if (area < 0.5) return false;
+                if (HasShortEdge(cur, minEdgeMm)) return false;
             }
 
-            // Collapse & minimum edge length check: every inset edge must keep its original direction.
-            for (int i = 0; i < n; i++)
-            {
-                UV a = res[i], b = res[(i + 1) % n];
-                double dot = (b.U - a.U) * dir[i].U + (b.V - a.V) * dir[i].V;
-                if (dot <= 0) return false;
-                if (minEdgeMm > 0.0)
-                {
-                    double rLocal = RadiusAtV(0.5 * (a.V + b.V));
-                    double dxp = (b.U - a.U) * rLocal;
-                    double dyp = (b.V - a.V) * _hd;
-                    if (System.Math.Sqrt(dxp * dxp + dyp * dyp) < minEdgeMm) return false;
-                }
-            }
-
-            result = res;
+            result = cur;
             return true;
+        }
+
+        private static List<UV> ClipUVHalfPlane(List<UV> poly, double a, double b, double c)
+        {
+            var output = new List<UV>(poly.Count + 1);
+            int n = poly.Count;
+            if (n == 0) return output;
+
+            UV prev = poly[n - 1];
+            double dp = a * prev.U + b * prev.V + c;
+            for (int i = 0; i < n; i++)
+            {
+                UV cur = poly[i];
+                double dc = a * cur.U + b * cur.V + c;
+                bool pIn = dp >= 0.0, cIn = dc >= 0.0;
+                if (cIn)
+                {
+                    if (!pIn)
+                    {
+                        double t = dp / (dp - dc);
+                        output.Add(new UV(prev.U + t * (cur.U - prev.U), prev.V + t * (cur.V - prev.V)));
+                    }
+                    output.Add(cur);
+                }
+                else if (pIn)
+                {
+                    double t = dp / (dp - dc);
+                    output.Add(new UV(prev.U + t * (cur.U - prev.U), prev.V + t * (cur.V - prev.V)));
+                }
+                prev = cur;
+                dp = dc;
+            }
+            return output;
+        }
+
+        private List<UV> DedupeUVPhysical(List<UV> poly, double minEdgeMm)
+        {
+            var res = new List<UV>(poly.Count);
+            for (int i = 0; i < poly.Count; i++)
+            {
+                UV cur = poly[i];
+                if (res.Count > 0)
+                {
+                    UV last = res[res.Count - 1];
+                    double rLocal = RadiusAtV(0.5 * (cur.V + last.V));
+                    double dx = (cur.U - last.U) * rLocal;
+                    double dy = (cur.V - last.V) * _hd;
+                    if (System.Math.Sqrt(dx * dx + dy * dy) < minEdgeMm) continue;
+                }
+                res.Add(cur);
+            }
+            while (res.Count > 1)
+            {
+                UV first = res[0], last = res[res.Count - 1];
+                double rLocal = RadiusAtV(0.5 * (first.V + last.V));
+                double dx = (first.U - last.U) * rLocal;
+                double dy = (first.V - last.V) * _hd;
+                if (System.Math.Sqrt(dx * dx + dy * dy) < minEdgeMm) res.RemoveAt(res.Count - 1);
+                else break;
+            }
+            return res;
+        }
+
+        private double PhysicalAreaMm2(List<UV> poly)
+        {
+            double area2 = 0.0;
+            int n = poly.Count;
+            for (int i = 0; i < n; i++)
+            {
+                UV a = poly[i], b = poly[(i + 1) % n];
+                double rA = RadiusAtV(a.V), rB = RadiusAtV(b.V);
+                area2 += (a.U * rA) * (b.V * _hd) - (b.U * rB) * (a.V * _hd);
+            }
+            return 0.5 * area2;
         }
 
         private bool HasShortEdge(List<UV> poly, double minEdgeMm)

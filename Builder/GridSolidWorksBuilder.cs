@@ -137,12 +137,100 @@ namespace GridSurfaceGen.Builder
             try
             {
                 string logPath = System.Environment.ExpandEnvironmentVariables(@"%USERPROFILE%\Desktop\GridSurfaceGen_build.log");
-                File.WriteAllText(logPath, _log.ToString());
+                File.AppendAllText(logPath, _log.ToString() + System.Environment.NewLine);
+                _log.Clear();
             }
             catch
             {
                 // Never mask build result/error with a log write failure.
             }
+        }
+
+        /// <summary>
+        /// Pure C# preview vertex generator for immediate-mode OpenGL drawing (zero CreateWireBody / Display3 calls).
+        /// Outputs flat (x0,y0,z0, x1,y1,z1, ...) line-segment coordinates in METRES offset slightly outward
+        /// along the surface normal to prevent z-fighting. Returns total cell count.
+        /// </summary>
+        public int BuildPreviewVertices(GridParameters p, int maxStepDeg, out double[] cellVertsMeters, out double[] ringVertsMeters)
+        {
+            cellVertsMeters = null;
+            ringVertsMeters = null;
+
+            List<object> faces = (p.SelectedFaces != null && p.SelectedFaces.Count > 0)
+                ? p.SelectedFaces
+                : (p.SelectedFace != null ? new List<object> { p.SelectedFace } : new List<object>());
+            if (faces.Count == 0) return 0;
+
+            double stepRad = Math.Max(2.0, maxStepDeg) * Math.PI / 180.0;
+            double ringStepRad = 12.0 * Math.PI / 180.0;
+            var cellVerts = new List<double>();
+            var ringVerts = new List<double>();
+            int totalCells = 0;
+
+            foreach (object faceObj in faces)
+            {
+                var face = faceObj as IFace2;
+                if (face == null) continue;
+
+                bool outward;
+                ConeDefinition cone = ExtractCone(face, out outward);
+                double sgn = outward ? 1.0 : -1.0;
+                double offsetMm = Math.Max(0.2, cone.RadiusAt(0.5 * cone.Height) * 0.001);
+
+                var engine = new GridMathEngine(cone, p);
+                List<CellLoop2D> loops = engine.GenerateCellLoops();
+                totalCells += loops.Count;
+
+                foreach (CellLoop2D c in loops)
+                {
+                    int n = c.Vertices.Count;
+                    for (int i = 0; i < n; i++)
+                    {
+                        UV a = c.Vertices[i], b = c.Vertices[(i + 1) % n];
+                        int k = Math.Max(1, (int)Math.Ceiling(Math.Abs(b.U - a.U) / stepRad));
+                        if (maxStepDeg >= 15 && k > 3) k = 3;
+
+                        Point3D prev = EvalOffsetPoint(engine, a.U, a.V, sgn, offsetMm);
+                        for (int s = 1; s <= k; s++)
+                        {
+                            double f = (double)s / k;
+                            Point3D cur = (s == k)
+                                ? EvalOffsetPoint(engine, b.U, b.V, sgn, offsetMm)
+                                : EvalOffsetPoint(engine, a.U + f * (b.U - a.U), a.V + f * (b.V - a.V), sgn, offsetMm);
+
+                            cellVerts.Add(M(prev.X)); cellVerts.Add(M(prev.Y)); cellVerts.Add(M(prev.Z));
+                            cellVerts.Add(M(cur.X));  cellVerts.Add(M(cur.Y));  cellVerts.Add(M(cur.Z));
+                            prev = cur;
+                        }
+                    }
+                }
+
+                // Top (v = 1) and bottom (v = 0) domain margin rings
+                int ringSegs = Math.Max(4, (int)Math.Ceiling(cone.AngularSpan / ringStepRad));
+                double[] vBounds = { 0.0, 1.0 };
+                foreach (double vb in vBounds)
+                {
+                    Point3D prev = EvalOffsetPoint(engine, cone.UStart, vb, sgn, offsetMm);
+                    for (int s = 1; s <= ringSegs; s++)
+                    {
+                        double u = cone.UStart + cone.AngularSpan * s / ringSegs;
+                        Point3D cur = EvalOffsetPoint(engine, u, vb, sgn, offsetMm);
+                        ringVerts.Add(M(prev.X)); ringVerts.Add(M(prev.Y)); ringVerts.Add(M(prev.Z));
+                        ringVerts.Add(M(cur.X));  ringVerts.Add(M(cur.Y));  ringVerts.Add(M(cur.Z));
+                        prev = cur;
+                    }
+                }
+            }
+
+            cellVertsMeters = cellVerts.ToArray();
+            ringVertsMeters = ringVerts.ToArray();
+            return totalCells;
+        }
+
+        private static Point3D EvalOffsetPoint(GridMathEngine engine, double u, double v, double sgn, double offsetMm)
+        {
+            SurfaceSample s = engine.EvaluateCone(u, v);
+            return s.Point + s.Normal * (sgn * offsetMm);
         }
 
         /// <summary>
@@ -448,6 +536,184 @@ namespace GridSurfaceGen.Builder
         // =========================================================================================
         // Solid pipeline
         // =========================================================================================
+        /// <summary>
+        /// Builds the modified solid body completely in memory for MacroFeature.Regenerate.
+        /// Never calls CreateFeatureFromBody3 or InsertDeleteBody2. Returns the validated IBody2,
+        /// or null with <paramref name="errorMsg"/> set on failure.
+        /// </summary>
+        public IBody2 BuildSolidBodyInMemory(IModelDoc2 doc, GridParameters p, IBody2 explicitEditBody, out string errorMsg)
+        {
+            errorMsg = null;
+            const int batchSize = 25;
+            UserProgressBar pb = null;
+            var totalSw = Stopwatch.StartNew();
+            long shellMs = 0, prismMs = 0, intersectMs = 0, boolMs = 0, validateMs = 0;
+            int totalCells = 0;
+
+            try
+            {
+                Log("============================================================");
+                Log("MacroFeature Regenerate started: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                Log(string.Format("Params: pattern={0} dir={1} side={2} mm angle={3} deg rib={4} mm depth={5} mm topMargin={6} mm botMargin={7} mm stagger={8}",
+                    p.PatternType, p.Direction, p.PolygonSideMm, p.PatternAngleDeg,
+                    p.RibThicknessMm, p.PocketDepthMm, p.TopMarginMm, p.BottomMarginMm, p.StaggerOddRows));
+
+                if (doc == null) throw new InvalidOperationException("Active document is null.");
+                var modeler = _app.GetModeler() as IModeler;
+                var mu = _app.GetMathUtility() as IMathUtility;
+                if (modeler == null || mu == null) throw new InvalidOperationException("IModeler / IMathUtility unavailable.");
+
+                List<object> faces = (p.SelectedFaces != null && p.SelectedFaces.Count > 0)
+                    ? p.SelectedFaces
+                    : (p.SelectedFace != null ? new List<object> { p.SelectedFace } : new List<object>());
+                if (faces.Count == 0) throw new InvalidOperationException("No target face selected.");
+
+                IBody2 origBody = explicitEditBody;
+                if (origBody == null)
+                {
+                    var firstFace = faces[0] as IFace2;
+                    if (firstFace != null) origBody = firstFace.GetBody() as IBody2;
+                }
+                if (origBody == null) throw new InvalidOperationException("Target body is unavailable.");
+
+                int origFaces = origBody.GetFaceCount();
+                double origVolMm3 = GetBodyVolumeMm3(doc, origBody);
+                Log(string.Format("Edit body '{0}': faces={1}, volume={2:F2} mm^3", origBody.Name, origFaces, origVolMm3));
+
+                var target = origBody.Copy2(true) as IBody2;
+                if (target == null) throw new InvalidOperationException("Body.Copy2 failed on edit body.");
+
+                bool pocket = p.Direction == GridDirection.CutPocket;
+                double depth = p.PocketDepthMm;
+                double overshoot = Math.Max(0.5, 0.1 * depth);
+                double free = pocket ? overshoot : depth;
+                double mat = pocket ? depth : overshoot;
+                double reach = 2.0 * (depth + overshoot);
+
+                // Pre-extract cones and cell loops for accurate progress bar count.
+                var work = new List<FaceBuildWork>();
+                int totalSteps = 1;
+                foreach (object faceObj in faces)
+                {
+                    var face = faceObj as IFace2;
+                    if (face == null) continue;
+                    bool outward;
+                    ConeDefinition cone = ExtractCone(face, out outward);
+                    var engine = new GridMathEngine(cone, p);
+                    List<CellLoop2D> loops2 = engine.GenerateCellLoops();
+                    List<CellLoop3D> loops3 = engine.GenerateCellLoops3D();
+                    totalCells += loops3.Count;
+                    int batches = (loops3.Count + batchSize - 1) / batchSize;
+                    totalSteps += 1 + loops3.Count + batches + (pocket ? 0 : 1);
+                    work.Add(new FaceBuildWork { Cone = cone, Outward = outward, Engine = engine, Loops2 = loops2, Loops3 = loops3 });
+                }
+                if (work.Count == 0) throw new InvalidOperationException("No valid conical/cylindrical faces found.");
+
+                try
+                {
+                    _app.GetUserProgressBar(out pb);
+                    if (pb != null) pb.Start(0, totalSteps, "GridSurfaceGen: Rebuilding MacroFeature...");
+                }
+                catch { pb = null; }
+
+                int step = 0;
+                var sw = new Stopwatch();
+                foreach (FaceBuildWork w in work)
+                {
+                    double sgn = w.Outward ? 1.0 : -1.0;
+
+                    if (pb != null) pb.UpdateTitle("GridSurfaceGen: Building frustum shell...");
+                    sw.Restart();
+                    IBody2 shell = MakeShell(modeler, mu, w.Cone, w.Engine, sgn, free, mat, 0.0, 0.0);
+                    sw.Stop();
+                    shellMs += sw.ElapsedMilliseconds;
+                    step++;
+                    if (pb != null) pb.UpdateProgress(step);
+
+                    int nCells = w.Loops3.Count;
+                    var prisms = new List<IBody2>(nCells);
+                    for (int ci = 0; ci < nCells; ci++)
+                    {
+                        if (pb != null) pb.UpdateTitle(string.Format("GridSurfaceGen: Building prism {0}/{1}...", ci + 1, nCells));
+
+                        sw.Restart();
+                        IBody2 prism = BuildPrism(modeler, mu, w.Engine, w.Loops2[ci], w.Loops3[ci], sgn, reach);
+                        sw.Stop();
+                        prismMs += sw.ElapsedMilliseconds;
+                        prisms.Add(prism);
+
+                        step++;
+                        if (pb != null) pb.UpdateProgress(step);
+                    }
+
+                    if (pocket)
+                    {
+                        long mergeMs = 0, finalCutMs = 0;
+                        target = CutPocketFast(doc, modeler, mu, w.Cone, w.Engine, sgn, depth, overshoot,
+                            target, prisms, shell, batchSize, origVolMm3, origFaces, pb, ref step, ref mergeMs, ref finalCutMs);
+                        intersectMs += mergeMs;
+                        boolMs += finalCutMs;
+                    }
+                    else
+                    {
+                        shell = BatchCut(shell, prisms, batchSize, "carve rib", pb, ref step, ref boolMs);
+                        if (pb != null) pb.UpdateTitle("GridSurfaceGen: Adding rib lattice...");
+                        sw.Restart();
+                        target = BoolOp(target, shell, swBodyOperationType_e.SWBODYADD, "add rib lattice");
+                        sw.Stop();
+                        boolMs += sw.ElapsedMilliseconds;
+                        step++;
+                        if (pb != null) pb.UpdateProgress(step);
+                    }
+                }
+
+                if (pb != null) pb.UpdateTitle("GridSurfaceGen: Validating result body...");
+                sw.Restart();
+                ValidateResultBody(doc, target, p.Direction, origVolMm3, origFaces);
+                sw.Stop();
+                validateMs = sw.ElapsedMilliseconds;
+                step++;
+                if (pb != null) pb.UpdateProgress(step);
+
+                return target;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                Log("REGENERATE FAILED: " + ex.Message);
+                Log(ex.ToString());
+                return null;
+            }
+            finally
+            {
+                totalSw.Stop();
+                if (pb != null)
+                {
+                    try { pb.End(); }
+                    catch { }
+                }
+
+                double denom = totalCells > 0 ? totalCells : 1.0;
+                Log("--- Regenerate timing breakdown ---");
+                Log(string.Format("  Shell frustum : {0} ms", shellMs));
+                Log(string.Format("  (a) Prisms ({0}) : {1} ms total ({2:F2} ms/cell)", totalCells, prismMs, prismMs / denom));
+                Log(string.Format("  (b) Tool merge   : {0} ms total ({1:F2} ms/cell)", intersectMs, intersectMs / denom));
+                Log(string.Format("  (c) Final cut    : {0} ms total", boolMs));
+                Log(string.Format("  Validate         : {0} ms", validateMs));
+                Log(string.Format("  TOTAL            : {0} ms", totalSw.ElapsedMilliseconds));
+                FlushBuildLog();
+            }
+        }
+
+        private sealed class FaceBuildWork
+        {
+            public ConeDefinition Cone;
+            public bool Outward;
+            public GridMathEngine Engine;
+            public List<CellLoop2D> Loops2;
+            public List<CellLoop3D> Loops3;
+        }
+
         private void BuildSolid(IModelDoc2 doc, IFace2 face, ConeDefinition cone, bool outward, GridMathEngine engine,
                                 GridParameters p, List<CellLoop2D> loops2, List<CellLoop3D> loops3)
         {
@@ -508,44 +774,31 @@ namespace GridSurfaceGen.Builder
                 step++;
                 if (pb != null) pb.UpdateProgress(step);
 
-                // (b) Build cell prisms (and intersect with shell for pockets)
+                // (b) Build cell prisms
                 double reach = 2.0 * (depth + overshoot);                 // prisms comfortably span the shell
-                var tools = new List<IBody2>(nCells);
+                var prisms = new List<IBody2>(nCells);
 
                 for (int ci = 0; ci < nCells; ci++)
                 {
                     if (pb != null)
-                        pb.UpdateTitle(string.Format("GridSurfaceGen: Building tool {0}/{1}...", ci + 1, nCells));
+                        pb.UpdateTitle(string.Format("GridSurfaceGen: Building prism {0}/{1}...", ci + 1, nCells));
 
                     sw.Restart();
                     IBody2 prism = BuildPrism(modeler, mu, engine, loops2[ci], loops3[ci], sgn, reach);
                     sw.Stop();
                     prismMs += sw.ElapsedMilliseconds;
-
-                    if (pocket)
-                    {
-                        sw.Restart();
-                        IBody2 shellCopy = shell.Copy2(true) as IBody2;
-                        if (shellCopy == null) throw new InvalidOperationException("Shell Copy2 failed at cell " + ci + ".");
-                        IBody2 tool = BoolOp(prism, shellCopy, swBodyOperationType_e.SWBODYINTERSECT, "pocket tool " + ci);
-                        sw.Stop();
-                        intersectMs += sw.ElapsedMilliseconds;
-                        tools.Add(tool);
-                    }
-                    else
-                    {
-                        tools.Add(prism);
-                    }
+                    prisms.Add(prism);
 
                     step++;
                     if (pb != null) pb.UpdateProgress(step);
                 }
 
-                // (c) Batched boolean cuts (MatchedBoolean4 with per-tool Operations2 fallback)
+                // (c) Fast single-subtract pocket cut or rib carve
                 // (d) Validate & commit
                 if (pocket)
                 {
-                    target = BatchCut(target, tools, batchSize, "cut pocket", pb, ref step, ref boolMs);
+                    target = CutPocketFast(doc, modeler, mu, cone, engine, sgn, depth, overshoot,
+                        target, prisms, shell, batchSize, origVolMm3, origFaces, pb, ref step, ref intersectMs, ref boolMs);
 
                     if (pb != null) pb.UpdateTitle("GridSurfaceGen: Validating and committing body...");
                     sw.Restart();
@@ -555,7 +808,7 @@ namespace GridSurfaceGen.Builder
                 }
                 else
                 {
-                    shell = BatchCut(shell, tools, batchSize, "carve rib", pb, ref step, ref boolMs);
+                    shell = BatchCut(shell, prisms, batchSize, "carve rib", pb, ref step, ref boolMs);
 
                     if (pb != null) pb.UpdateTitle("GridSurfaceGen: Inserting rib lattice body...");
                     sw.Restart();
@@ -577,12 +830,101 @@ namespace GridSurfaceGen.Builder
 
                 double denom = nCells > 0 ? nCells : 1.0;
                 Log("--- Timing breakdown ---");
-                Log(string.Format("  Shell frustum : {0} ms", shellMs));
-                Log(string.Format("  Prisms ({0})  : {1} ms total ({2:F2} ms/cell)", nCells, prismMs, prismMs / denom));
-                Log(string.Format("  Intersect     : {0} ms total ({1:F2} ms/cell)", intersectMs, intersectMs / denom));
-                Log(string.Format("  Booleans      : {0} ms total ({1:F2} ms/cell)", boolMs, boolMs / denom));
-                Log(string.Format("  Validate+Cmt  : {0} ms", commitMs));
-                Log(string.Format("  TOTAL         : {0} ms", totalSw.ElapsedMilliseconds));
+                Log(string.Format("  Shell frustum    : {0} ms", shellMs));
+                Log(string.Format("  (a) Prisms ({0}) : {1} ms total ({2:F2} ms/cell)", nCells, prismMs, prismMs / denom));
+                Log(string.Format("  (b) Tool merge   : {0} ms total ({1:F2} ms/cell)", intersectMs, intersectMs / denom));
+                Log(string.Format("  (c) Final cut    : {0} ms total", boolMs));
+                Log(string.Format("  Validate+Cmt     : {0} ms", commitMs));
+                Log(string.Format("  TOTAL            : {0} ms", totalSw.ElapsedMilliseconds));
+            }
+        }
+
+        /// <summary>
+        /// Fast Cut Pocket path: carves all prisms out of a lightweight 6-face ribShell, subtracts that
+        /// carved lattice from a slightly thicker solidBand to yield ONE single connected pocket tool,
+        /// and performs ONE single MatchedBoolean4 subtract against the main body. Falls back to
+        /// per-cell intersect + BatchCut if the carrier-connected tool collides or fails validation.
+        /// </summary>
+        private IBody2 CutPocketFast(IModelDoc2 doc, IModeler modeler, IMathUtility mu, ConeDefinition cone,
+                                     GridMathEngine engine, double sgn, double depth, double overshoot,
+                                     IBody2 target, List<IBody2> prisms, IBody2 pocketShell, int batchSize,
+                                     double origVolMm3, int origFaces, UserProgressBar pb,
+                                     ref int step, ref long mergeMs, ref long finalCutMs)
+        {
+            IBody2 targetBackup = target.Copy2(true) as IBody2;
+            var sw = new Stopwatch();
+
+            try
+            {
+                if (pb != null) pb.UpdateTitle("GridSurfaceGen: Building combined pocket tool...");
+                sw.Restart();
+
+                // Build padded ribShell so it never shares coplanar faces with solidBand during subtraction.
+                double ribFree = 0.5 * overshoot;
+                double ribMat = depth + 0.5;
+                IBody2 ribShell = MakeShell(modeler, mu, cone, engine, sgn, ribFree, ribMat, 1.0, 0.01);
+
+                long carveMs = 0;
+                ribShell = BatchCut(ribShell, prisms, batchSize, "carve pocket lattice", pb, ref step, ref carveMs);
+
+                // solidBand spans depth inward and 1.5*overshoot outward; subtracting carvedRibShell leaves all
+                // pocket plugs joined by a thin outer carrier ring in ONE solid body.
+                double bandFree = 1.5 * overshoot;
+                IBody2 solidBand = MakeShell(modeler, mu, cone, engine, sgn, bandFree, depth, 0.0, 0.0);
+                IBody2 combinedTool = BoolOp(solidBand, ribShell, swBodyOperationType_e.SWBODYCUT, "build combined pocket tool");
+
+                sw.Stop();
+                mergeMs += sw.ElapsedMilliseconds;
+                Log(string.Format("  Combined pocket tool built in {0} ms (carve={1} ms, faces={2}).",
+                    sw.ElapsedMilliseconds, carveMs, combinedTool.GetFaceCount()));
+
+                if (pb != null) pb.UpdateTitle("GridSurfaceGen: Subtracting combined pocket tool...");
+                sw.Restart();
+                IBody2 next = null;
+                int err = 0;
+                try
+                {
+                    object raw = target.MatchedBoolean4((int)swBodyOperationType_e.SWBODYCUT,
+                        new DispatchWrapper[] { new DispatchWrapper(combinedTool) }, 0, null, null, 0.0, out err);
+                    if (err == 0)
+                        next = TryPickLargestBody(raw, "single final pocket cut");
+                }
+                catch (Exception ex)
+                {
+                    Log("  Single MatchedBoolean4 threw (" + ex.Message + "); trying Operations2.");
+                    err = -1;
+                }
+
+                if (next == null)
+                {
+                    Log(string.Format("  Single MatchedBoolean4 returned err={0} ({1}); trying single Operations2.",
+                        err, (swBodyOperationError_e)err));
+                    next = BoolOp(target, combinedTool, swBodyOperationType_e.SWBODYCUT, "single final pocket cut");
+                }
+                sw.Stop();
+                finalCutMs += sw.ElapsedMilliseconds;
+                Log(string.Format("  Single final pocket subtract completed in {0} ms.", sw.ElapsedMilliseconds));
+
+                ValidateResultBody(doc, next, GridDirection.CutPocket, origVolMm3, origFaces);
+                return next;
+            }
+            catch (Exception ex)
+            {
+                Log("WARNING: Fast single-tool Cut Pocket failed (" + ex.Message + "); falling back to per-cell intersect + BatchCut.");
+                if (targetBackup == null) throw;
+
+                var tools = new List<IBody2>(prisms.Count);
+                sw.Restart();
+                for (int ci = 0; ci < prisms.Count; ci++)
+                {
+                    IBody2 shellCopy = pocketShell.Copy2(true) as IBody2;
+                    if (shellCopy == null) throw new InvalidOperationException("Shell Copy2 failed at cell " + ci + ".");
+                    tools.Add(BoolOp(prisms[ci], shellCopy, swBodyOperationType_e.SWBODYINTERSECT, "pocket tool " + ci));
+                }
+                sw.Stop();
+                mergeMs += sw.ElapsedMilliseconds;
+
+                return BatchCut(targetBackup, tools, batchSize, "cut pocket fallback", pb, ref step, ref finalCutMs);
             }
         }
 
@@ -693,9 +1035,10 @@ namespace GridSurfaceGen.Builder
 
         // ---- shell (frustum band between two offset cones, trimmed to angular span for partial faces) --
         private IBody2 MakeShell(IModeler modeler, IMathUtility mu, ConeDefinition cone, GridMathEngine engine,
-                                 double sgn, double free, double mat)
+                                 double sgn, double free, double mat, double axialPadMm = 0.0, double anglePadRad = 0.0)
         {
-            double tA = engine.AxialAt(0.0), tB = engine.AxialAt(1.0);
+            double tA = engine.AxialAt(0.0) - axialPadMm;
+            double tB = engine.AxialAt(1.0) + axialPadMm;
             double cosA = cone.Height / cone.SlantLength;
 
             double[] rFree = { cone.RadiusAt(tA) + sgn * free / cosA, cone.RadiusAt(tB) + sgn * free / cosA };
@@ -721,27 +1064,33 @@ namespace GridSurfaceGen.Builder
 
             if (!cone.IsFullWrap)
             {
-                double rBig = Math.Max(outer[0], outer[1]) * 1.5 + 5.0;
-                IBody2 sector = MakeSectorPrism(modeler, mu, cone, tA - 1.0, tB + 1.0, rBig);
-                body = BoolOp(body, sector, swBodyOperationType_e.SWBODYINTERSECT, "trim shell to angular span");
+                double uStart = cone.UStart - anglePadRad;
+                double uEnd = cone.UEnd + anglePadRad;
+                if (uEnd - uStart < GridMathEngine.TwoPi - 1e-4)
+                {
+                    double rBig = Math.Max(outer[0], outer[1]) * 1.5 + 5.0;
+                    IBody2 sector = MakeSectorPrism(modeler, mu, cone, tA - 1.0, tB + 1.0, rBig, uStart, uEnd);
+                    body = BoolOp(body, sector, swBodyOperationType_e.SWBODYINTERSECT, "trim shell to angular span");
+                }
             }
             return body;
         }
 
         private IBody2 MakeSectorPrism(IModeler modeler, IMathUtility mu, ConeDefinition cone,
-                                       double tMin, double tMax, double rBig)
+                                       double tMin, double tMax, double rBig, double uStart, double uEnd)
         {
             Vector3D a = cone.AxisDirection;
             Vector3D e1 = cone.ReferenceDirection.Value;
             Vector3D e2 = Vector3D.Cross(a, e1);
+            double span = uEnd - uStart;
 
-            int segs = Math.Max(4, (int)Math.Ceiling(cone.AngularSpan / (15.0 * Math.PI / 180.0)));
+            int segs = Math.Max(4, (int)Math.Ceiling(span / (15.0 * Math.PI / 180.0)));
             Point3D topOrigin = cone.AxisOrigin + a * tMax;
             var pts = new Point3D[segs + 2];
             pts[0] = topOrigin;
             for (int k = 0; k <= segs; k++)
             {
-                double u = cone.UStart + cone.AngularSpan * k / segs;
+                double u = uStart + span * k / segs;
                 pts[k + 1] = topOrigin + (e1 * Math.Cos(u) + e2 * Math.Sin(u)) * rBig;
             }
             return ExtrudePolygon(modeler, mu, pts, topOrigin, a * -1.0, e1, tMax - tMin);
