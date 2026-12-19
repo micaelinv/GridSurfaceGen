@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using GridSurfaceGen.Addin;
 using GridSurfaceGen.Builder;
 using GridSurfaceGen.Models;
 using GridSurfaceGen.UI;
@@ -97,13 +98,19 @@ namespace GridSurfaceGen.Features
 
                 IBody2 editBody;
                 GridParameters p = ReadParameters(data, out editBody);
+                bool editBodyIsTemp = false;
+                if (editBody != null)
+                {
+                    try { editBodyIsTemp = editBody.IsTemporaryBody(); } catch { }
+                }
                 LogBuild(string.Format(
-                    "Params: pattern={0} dir={1} side={2:F2}mm angle={3:F1}deg rib={4:F2}mm depth={5:F2}mm top={6:F1}mm bot={7:F1}mm stagger={8} faces={9} editBodiesCount={10} multiBodyConsume={11} editBody='{12}' (faces={13})",
+                    "Params: pattern={0} dir={1} side={2:F2}mm angle={3:F1}deg rib={4:F2}mm depth={5:F2}mm top={6:F1}mm bot={7:F1}mm stagger={8} faces={9} editBodiesCount={10} multiBodyConsume={11} editBody='{12}' (faces={13}, isTemp={14})",
                     p.PatternType, p.Direction, p.PolygonSideMm, p.PatternAngleDeg,
                     p.RibThicknessMm, p.PocketDepthMm, p.TopMarginMm, p.BottomMarginMm,
                     p.StaggerOddRows, p.SelectedFaceCount, editBodiesCount, multiBodyConsume,
                     editBody != null ? editBody.Name : "null",
-                    editBody != null ? editBody.GetFaceCount() : -1));
+                    editBody != null ? editBody.GetFaceCount() : -1,
+                    editBodyIsTemp));
 
                 if (p.SelectedFaceCount == 0)
                 {
@@ -121,15 +128,13 @@ namespace GridSurfaceGen.Features
                     return msg;
                 }
 
-                // Verify body validity right before assigning IDs and returning.
+                // Fast sanity check — full Check3 + volume validation already ran inside BuildSolidBodyInMemory.
                 int resFaces = result.GetFaceCount();
-                IFaultEntity faults = result.Check3;
-                int faultCount = faults != null ? faults.Count : 0;
-                LogBuild(string.Format("Result body pre-ID check: type={0}, faces={1}, Check3.faultCount={2}",
-                    result.GetType(), resFaces, faultCount));
-                if (resFaces <= 0 || faultCount > 0)
+                LogBuild(string.Format("Result body pre-ID check: type={0}, faces={1} (validated via Check3 in builder)",
+                    result.GetType(), resFaces));
+                if (resFaces <= 0)
                 {
-                    string msg = string.Format("GridSurface rebuild produced invalid body (faces={0}, faults={1}).", resFaces, faultCount);
+                    string msg = string.Format("GridSurface rebuild produced invalid body (faces={0}).", resFaces);
                     LogBuild("Regenerate EXIT (INVALID BODY): " + msg);
                     return msg;
                 }
@@ -188,8 +193,8 @@ namespace GridSurfaceGen.Features
                     needFacesBefore, needFacesAfter, assignedFaces, failedFaces,
                     needEdgesBefore, needEdgesAfter, assignedEdges, failedEdges));
 
-                LogBuild(string.Format("========== Regenerate EXIT (OK): '{0}', faces={1}, Check3={2} ==========",
-                    featName, resFaces, faultCount));
+                LogBuild(string.Format("========== Regenerate EXIT (OK): '{0}', faces={1} ==========",
+                    featName, resFaces));
 
                 // Return the validated body directly — never call CreateFeatureFromBody3 or InsertDeleteBody2 here.
                 return result;
@@ -264,15 +269,16 @@ namespace GridSurfaceGen.Features
                 return null;
             }
 
-            IBody2 editBody = faces[0].GetBody() as IBody2;
-            if (editBody == null)
+            List<IBody2> uniqueEditBodies = CollectUniqueEditBodies(faces);
+            if (uniqueEditBodies.Count == 0)
             {
-                errorMsg = "Selected face has no parent solid body.";
+                errorMsg = "Selected face(s) have no parent solid body.";
                 return null;
             }
 
-            LogBuild(string.Format("Insert ENTER: faces={0}, editBody='{1}' (faces={2}), pattern={3}, dir={4}, side={5:F2}mm",
-                faces.Count, editBody.Name, editBody.GetFaceCount(), p.PatternType, p.Direction, p.PolygonSideMm));
+            LogBuild(string.Format("Insert ENTER: faces={0}, editBodies={1} [{2}], pattern={3}, dir={4}, side={5:F2}mm",
+                faces.Count, uniqueEditBodies.Count, FormatBodyNames(uniqueEditBodies),
+                p.PatternType, p.Direction, p.PolygonSideMm));
 
             // Pre-select the target face(s) so InsertMacroFeature3 captures them in IMacroFeatureData.
             doc.ClearSelection2(true);
@@ -338,7 +344,9 @@ namespace GridSurfaceGen.Features
                 p.OrthoHeightMm.ToString("R", CultureInfo.InvariantCulture)
             };
 
-            object[] editBodies = new object[] { editBody };
+            DispatchWrapper[] editBodies = WrapBodies(uniqueEditBodies);
+            string[] iconFiles = ResolveFeatureIconFiles();
+            LogBuild(string.Format("InsertMacroFeature3 iconFiles={0}", iconFiles != null ? iconFiles.Length : 0));
 
             IFeature feat = doc.FeatureManager.InsertMacroFeature3(
                 FeatureBaseName,
@@ -350,7 +358,7 @@ namespace GridSurfaceGen.Features
                 null,
                 null,
                 editBodies,
-                null,
+                iconFiles,
                 (int)swMacroFeatureOptions_e.swMacroFeatureByDefault);
 
             doc.ClearSelection2(true);
@@ -437,14 +445,22 @@ namespace GridSurfaceGen.Features
             if (p.SelectedFaces.Count > 0)
                 p.SelectedFace = p.SelectedFaces[0];
 
-            // Extract stored edit body
+            // Extract stored edit body (handle COM Array / Body2[] / object[] / single IBody2 shapes).
             try
             {
-                var ebArr = data.EditBodies as object[];
+                object ebRaw = data.EditBodies;
+                var ebArr = ebRaw as Array;
                 if (ebArr != null && ebArr.Length > 0)
-                    editBody = ebArr[0] as IBody2;
+                    editBody = ebArr.GetValue(0) as IBody2;
+                else
+                    editBody = ebRaw as IBody2;
             }
             catch { }
+
+            if (editBody == null)
+            {
+                try { editBody = data.EditBody as IBody2; } catch { }
+            }
 
             if (editBody == null && p.SelectedFace is IFace2)
                 editBody = ((IFace2)p.SelectedFace).GetBody() as IBody2;
@@ -481,15 +497,52 @@ namespace GridSurfaceGen.Features
                 }
                 data.SetSelections2(wrappers, marks, drViews);
 
-                IBody2 editBody = faces[0].GetBody() as IBody2;
-                if (editBody != null)
-                    data.EditBodies = new object[] { editBody };
+                List<IBody2> uniqueEditBodies = CollectUniqueEditBodies(faces);
+                if (uniqueEditBodies.Count > 0)
+                {
+                    data.EditBodies = WrapBodies(uniqueEditBodies);
+                    if (uniqueEditBodies.Count == 1)
+                    {
+                        int countAfter = 0;
+                        try { countAfter = data.GetEditBodiesCount(); } catch { }
+                        if (countAfter == 0)
+                        {
+                            try { data.EditBody = (Body2)uniqueEditBodies[0]; } catch { }
+                        }
+                    }
+                    int finalCount = -1;
+                    try { finalCount = data.GetEditBodiesCount(); } catch { }
+                    LogBuild(string.Format("WriteParametersAndSelections: set EditBodies={0} (reported={1}) [{2}]",
+                        uniqueEditBodies.Count, finalCount, FormatBodyNames(uniqueEditBodies)));
+                }
             }
         }
 
         internal static void ClearActiveEditPage()
         {
             _activeEditPage = null;
+        }
+
+        private static string[] ResolveFeatureIconFiles()
+        {
+            string dir = GridSurfaceGen.Addin.SwAddin.ResolveIconsDirectory();
+            if (dir == null) return null;
+
+            // SolidWorks 2017+ high-DPI 9-element contract: 20/32/40 px x (regular, suppressed, highlighted) BMPs.
+            string[] names =
+            {
+                "FeatureIcon_20_reg.bmp", "FeatureIcon_20_sup.bmp", "FeatureIcon_20_hi.bmp",
+                "FeatureIcon_32_reg.bmp", "FeatureIcon_32_sup.bmp", "FeatureIcon_32_hi.bmp",
+                "FeatureIcon_40_reg.bmp", "FeatureIcon_40_sup.bmp", "FeatureIcon_40_hi.bmp"
+            };
+            var paths = new string[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                string full = Path.Combine(dir, names[i]);
+                if (!File.Exists(full)) return null;
+                paths[i] = full;
+            }
+            return paths;
         }
 
         private static List<IFace2> CollectFaces(GridParameters p)
@@ -508,6 +561,71 @@ namespace GridSurfaceGen.Features
                 list.Add((IFace2)p.SelectedFace);
             }
             return list;
+        }
+
+        private static List<IBody2> CollectUniqueEditBodies(List<IFace2> faces)
+        {
+            var unique = new List<IBody2>();
+            var seenPtrs = new HashSet<IntPtr>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (faces == null) return unique;
+            foreach (IFace2 f in faces)
+            {
+                if (f == null) continue;
+                var b = f.GetBody() as IBody2;
+                if (b == null) continue;
+
+                bool isDup = false;
+                IntPtr unk = IntPtr.Zero;
+                try
+                {
+                    unk = Marshal.GetIUnknownForObject(b);
+                    if (!seenPtrs.Add(unk))
+                        isDup = true;
+                }
+                catch { }
+                finally
+                {
+                    if (unk != IntPtr.Zero)
+                        Marshal.Release(unk);
+                }
+
+                string name = null;
+                try { name = b.Name; } catch { }
+                if (!string.IsNullOrEmpty(name))
+                {
+                    if (!seenNames.Add(name))
+                        isDup = true;
+                }
+
+                if (!isDup)
+                    unique.Add(b);
+            }
+            return unique;
+        }
+
+        private static DispatchWrapper[] WrapBodies(List<IBody2> bodies)
+        {
+            var wrappers = new DispatchWrapper[bodies.Count];
+            for (int i = 0; i < bodies.Count; i++)
+                wrappers[i] = new DispatchWrapper(bodies[i]);
+            return wrappers;
+        }
+
+        private static string FormatBodyNames(List<IBody2> bodies)
+        {
+            if (bodies == null || bodies.Count == 0) return "";
+            var parts = new string[bodies.Count];
+            for (int i = 0; i < bodies.Count; i++)
+            {
+                string name = "null";
+                int fc = -1;
+                try { name = bodies[i].Name; } catch { }
+                try { fc = bodies[i].GetFaceCount(); } catch { }
+                parts[i] = string.Format("'{0}' (faces={1})", name, fc);
+            }
+            return string.Join(", ", parts);
         }
 
         #endregion

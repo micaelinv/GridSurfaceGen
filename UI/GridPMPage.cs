@@ -74,6 +74,7 @@ namespace GridSurfaceGen.UI
         private IPropertyManagerPageCheckbox _staggerRowsCheck;
         private IPropertyManagerPageCombobox _patternCombo;
         private IPropertyManagerPageCheckbox _orthoSquareCheck;
+        private IPropertyManagerPageLabel _orthoHeightLabel;
         private IPropertyManagerPageNumberbox _polygonSide, _orthoHeight, _ribThk, _depth, _patternAngle, _topMargin, _botMargin;
 
         public ISldWorks SwApp { get { return _swApp; } }
@@ -231,7 +232,7 @@ namespace GridSurfaceGen.UI
 
             _orthoHeight = AddLabeledNumber(grpLayout, OrthoHeightId, "Ortho height",
                 "Orthogrid axial cell height when Square cells is unchecked",
-                swNumberboxUnitType_e.swNumberBox_Length, 0.001, 2.0, init.OrthoHeightMm / 1000.0, 0.005, y);
+                swNumberboxUnitType_e.swNumberBox_Length, 0.001, 2.0, init.OrthoHeightMm / 1000.0, 0.005, y, out _orthoHeightLabel);
             y += RowHeight;
 
             _ribThk = AddLabeledNumber(grpLayout, RibThkId, "Rib thickness",
@@ -258,6 +259,8 @@ namespace GridSurfaceGen.UI
             _botMargin = AddLabeledNumber(grpLayout, BotMarginId, "Bottom margin",
                 "Unpatterned axial margin at the bottom edge of the face",
                 swNumberboxUnitType_e.swNumberBox_Length, 0.0, 1.0, init.BottomMarginMm / 1000.0, 0.001, y);
+
+            UpdateOrthoControlsVisibility(init.PatternType, init.OrthoSquare);
         }
 
         private static void PositionControl(IPropertyManagerPageControl ctrl, short left, short width, short top)
@@ -311,7 +314,17 @@ namespace GridSurfaceGen.UI
                                                                swNumberboxUnitType_e unit, double min, double max,
                                                                double def, double inc, short rowTop)
         {
-            AddSideLabel(grp, id, labelCaption, tip, rowTop);
+            IPropertyManagerPageLabel unusedLabel;
+            return AddLabeledNumber(grp, id, labelCaption, tip, unit, min, max, def, inc, rowTop, out unusedLabel);
+        }
+
+        private IPropertyManagerPageNumberbox AddLabeledNumber(IPropertyManagerPageGroup grp, int id,
+                                                               string labelCaption, string tip,
+                                                               swNumberboxUnitType_e unit, double min, double max,
+                                                               double def, double inc, short rowTop,
+                                                               out IPropertyManagerPageLabel label)
+        {
+            label = AddSideLabel(grp, id, labelCaption, tip, rowTop);
 
             var nb = (IPropertyManagerPageNumberbox)grp.AddControl2(id,
                 (short)swPropertyManagerPageControlType_e.swControlType_Numberbox,
@@ -321,6 +334,35 @@ namespace GridSurfaceGen.UI
             nb.SetRange2((int)unit, min, max, true, inc, inc * 10, inc / 10);
             nb.Value = def;
             return nb;
+        }
+
+        /// <summary>
+        /// Shows Orthogrid-specific controls only when Pattern == Orthogrid (and Ortho height only when
+        /// Square cells is unchecked). Uses cached C# state only; never reads back from COM controls.
+        /// </summary>
+        public void UpdateOrthoControlsVisibility(PatternType pattern, bool orthoSquare)
+        {
+            if (_wasClosed || _page == null) return;
+
+            bool showOrtho = (pattern == PatternType.Orthogrid);
+            bool showOrthoHeight = showOrtho && !orthoSquare;
+
+            SetControlVisible(_orthoSquareCheck as IPropertyManagerPageControl, showOrtho);
+            SetControlVisible(_orthoHeightLabel as IPropertyManagerPageControl, showOrthoHeight);
+            SetControlVisible(_orthoHeight as IPropertyManagerPageControl, showOrthoHeight);
+        }
+
+        private static void SetControlVisible(IPropertyManagerPageControl ctrl, bool visible)
+        {
+            if (ctrl == null) return;
+            try
+            {
+                ctrl.Visible = visible;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("[GridSurfaceGen] SetControlVisible failed: " + ex.Message);
+            }
         }
 
         public void SetActive(bool active)
@@ -417,6 +459,7 @@ namespace GridSurfaceGen.UI
             _staggerRowsCheck = null;
             _patternCombo = null;
             _orthoSquareCheck = null;
+            _orthoHeightLabel = null;
             _polygonSide = null;
             _orthoHeight = null;
             _ribThk = null;

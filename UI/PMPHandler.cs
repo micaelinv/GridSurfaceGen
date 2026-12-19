@@ -258,6 +258,7 @@ namespace GridSurfaceGen.UI
             if (_activeModelDoc == null)
                 _activeModelDoc = _page.SwApp != null ? _page.SwApp.ActiveDoc as IModelDoc2 : null;
             _page.SetActive(true);
+            _page.UpdateOrthoControlsVisibility(_currentParams.PatternType, _currentParams.OrthoSquare);
             _page.ReadSelectedFacesInto(_currentParams);
             _glPreview.Attach(_activeModelDoc);
 
@@ -420,6 +421,8 @@ namespace GridSurfaceGen.UI
                     break;
                 case GridPMPage.PatternId:
                     _currentParams.PatternType = (PatternType)Item;
+                    if (_isPageOpen && !_isClosing)
+                        _page.UpdateOrthoControlsVisibility(_currentParams.PatternType, _currentParams.OrthoSquare);
                     break;
             }
             UpdatePreview("OnComboboxSelectionChanged", false);
@@ -439,6 +442,8 @@ namespace GridSurfaceGen.UI
                     break;
                 case GridPMPage.OrthoSquareId:
                     _currentParams.OrthoSquare = Checked;
+                    if (_isPageOpen && !_isClosing)
+                        _page.UpdateOrthoControlsVisibility(_currentParams.PatternType, _currentParams.OrthoSquare);
                     break;
             }
             UpdatePreview("OnCheckboxCheck", false);

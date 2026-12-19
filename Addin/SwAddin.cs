@@ -81,13 +81,61 @@ namespace GridSurfaceGen.Addin
 
         #region CommandManager
 
+        internal static string ResolveIconsDirectory()
+        {
+            try
+            {
+                string asmDir = Path.GetDirectoryName(typeof(SwAddin).Assembly.Location);
+                if (!string.IsNullOrEmpty(asmDir))
+                {
+                    string beside = Path.Combine(asmDir, "Resources", "Icons");
+                    if (Directory.Exists(beside)) return beside;
+
+                    string projFallback = Path.GetFullPath(Path.Combine(asmDir, @"..\..\..\Resources\Icons"));
+                    if (Directory.Exists(projFallback)) return projFallback;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static string[] ResolveCommandIconPaths()
+        {
+            string dir = ResolveIconsDirectory();
+            if (dir == null) return null;
+
+            string[] names =
+            {
+                "GridSurface_20.png",
+                "GridSurface_32.png",
+                "GridSurface_40.png",
+                "GridSurface_64.png",
+                "GridSurface_96.png",
+                "GridSurface_128.png"
+            };
+            var paths = new string[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                string full = Path.Combine(dir, names[i]);
+                if (!File.Exists(full)) return null;
+                paths[i] = full;
+            }
+            return paths;
+        }
+
         private void AddCommandManagerUI()
         {
             int errors = 0;
             _cmdGroup = _cmdMgr.CreateCommandGroup2(MainCmdGroupId, AddinTitle,
                 "Grid surface pattern generator", "Grid surface pattern generator", -1, true, ref errors);
 
-            // No icon strip yet: icons can be added later via _cmdGroup.IconList / MainIconList.
+            string[] iconPaths = ResolveCommandIconPaths();
+            if (iconPaths != null)
+            {
+                _cmdGroup.MainIconList = iconPaths;
+                _cmdGroup.IconList = iconPaths;
+            }
+
             int itemIdx = _cmdGroup.AddCommandItem2("Grid Surface", -1,
                 "Open the Grid Surface PropertyManager page", "Grid Surface",
                 0, "ShowGridPage", "GridPageEnable", GridCmdId,
@@ -124,6 +172,10 @@ namespace GridSurfaceGen.Addin
 
         private void AddToolsMenuItem()
         {
+            string iconDir = ResolveIconsDirectory();
+            string menuIcon = iconDir != null ? Path.Combine(iconDir, "GridSurface_20.png") : null;
+            if (menuIcon != null && !File.Exists(menuIcon)) menuIcon = null;
+
             // Fallback Tools -> Grid Surface menu item for Part documents
             _swApp.AddMenuItem5(
                 (int)swDocumentTypes_e.swDocPART,
@@ -133,7 +185,7 @@ namespace GridSurfaceGen.Addin
                 "ShowGridPage",
                 "GridPageEnable",
                 "Open the Grid Surface PropertyManager page",
-                null);
+                menuIcon);
         }
 
         private void RemoveToolsMenuItem()
@@ -174,11 +226,28 @@ namespace GridSurfaceGen.Addin
         public static void RegisterFunction(Type t)
         {
             string key = "SOFTWARE\\SolidWorks\\Addins\\{" + t.GUID.ToString() + "}";
+            string addInIconPath = null;
+            try
+            {
+                string asmDir = Path.GetDirectoryName(t.Assembly.Location);
+                if (!string.IsNullOrEmpty(asmDir))
+                    addInIconPath = Path.Combine(asmDir, "Resources", "Icons", "GridSurfaceGen_AddIn.bmp");
+                if (string.IsNullOrEmpty(addInIconPath) || !File.Exists(addInIconPath))
+                {
+                    string iconDir = ResolveIconsDirectory();
+                    if (!string.IsNullOrEmpty(iconDir))
+                        addInIconPath = Path.Combine(iconDir, "GridSurfaceGen_AddIn.bmp");
+                }
+            }
+            catch { }
+
             using (RegistryKey k = Registry.LocalMachine.CreateSubKey(key))
             {
                 k.SetValue(null, 0, RegistryValueKind.DWord);           // 0 = don't load at startup by default
                 k.SetValue("Description", AddinDescription);
                 k.SetValue("Title", AddinTitle);
+                if (!string.IsNullOrEmpty(addInIconPath))
+                    k.SetValue("Icon Path", addInIconPath, RegistryValueKind.String);
             }
 
             // Per-user "load at startup" flag
@@ -192,7 +261,13 @@ namespace GridSurfaceGen.Addin
         [ComUnregisterFunction]
         public static void UnregisterFunction(Type t)
         {
-            Registry.LocalMachine.DeleteSubKey("SOFTWARE\\SolidWorks\\Addins\\{" + t.GUID.ToString() + "}", false);
+            string key = "SOFTWARE\\SolidWorks\\Addins\\{" + t.GUID.ToString() + "}";
+            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(key, true))
+            {
+                if (k != null)
+                    k.DeleteValue("Icon Path", false);
+            }
+            Registry.LocalMachine.DeleteSubKey(key, false);
             Registry.CurrentUser.DeleteSubKey("Software\\SolidWorks\\AddInsStartup\\{" + t.GUID.ToString() + "}", false);
         }
 

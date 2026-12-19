@@ -191,8 +191,15 @@ namespace GridSurfaceGen.Geometry
         /// <summary>Cell loops evaluated on the surface: 3D vertices + outward normals.</summary>
         public List<CellLoop3D> GenerateCellLoops3D()
         {
+            return GenerateCellLoops3D(GenerateCellLoops());
+        }
+
+        /// <summary>Evaluates pre-generated (u,v) cell loops on the surface without re-running lattice generation.</summary>
+        public List<CellLoop3D> GenerateCellLoops3D(List<CellLoop2D> loops2)
+        {
             var result = new List<CellLoop3D>();
-            foreach (CellLoop2D c in GenerateCellLoops())
+            if (loops2 == null) return result;
+            foreach (CellLoop2D c in loops2)
             {
                 var l = new CellLoop3D { Pattern = c.Pattern, Row = c.Row, Column = c.Column };
                 foreach (UV uv in c.Vertices)
